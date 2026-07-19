@@ -45,6 +45,11 @@ from vllm.model_executor.model_loader import get_model_loader
 from vllm.multimodal import MULTIMODAL_REGISTRY
 from vllm.sequence import IntermediateTensors
 from vllm.tasks import SupportedTask
+from vllm.tracing.prompt_flow import (
+    get_prompt_flow_tracer,
+    prompt_flow_emit,
+    summarize_tensors,
+)
 from vllm.utils.math_utils import cdiv
 from vllm.utils.mem_utils import DeviceMemoryProfiler, format_gib
 from vllm.utils.torch_utils import PIN_MEMORY, STR_DTYPE_TO_TORCH_DTYPE
@@ -1280,6 +1285,27 @@ class GPUModelRunner(LoRAModelRunnerMixin):
             model_inputs["intermediate_tensors"] = IntermediateTensors(new_tensors)
             del intermediate_tensors
 
+        if not dummy_run and get_prompt_flow_tracer() is not None:
+            prompt_flow_emit(
+                "model_runner",
+                "inputs.prepared",
+                req_ids=input_batch.req_ids,
+                num_requests=input_batch.num_reqs,
+                num_scheduled_tokens=input_batch.num_scheduled_tokens.tolist(),
+                num_tokens=input_batch.num_tokens,
+                num_tokens_after_padding=input_batch.num_tokens_after_padding,
+                tensors=summarize_tensors(
+                    {
+                        "model_inputs": model_inputs,
+                        "query_start_loc": input_batch.query_start_loc,
+                        "seq_lens": input_batch.seq_lens,
+                        "logits_indices": input_batch.logits_indices,
+                        "block_tables": block_tables,
+                        "slot_mappings": slot_mappings,
+                    }
+                ),
+            )
+
         # Update the EPLB meta.
         self.eplb.prepare_forward(self.model_config, input_batch.num_tokens)
 
@@ -1338,6 +1364,20 @@ class GPUModelRunner(LoRAModelRunnerMixin):
             aux_hidden_states = None
             output_intermediate_tensors = model_output
 
+        if not dummy_run and get_prompt_flow_tracer() is not None:
+            prompt_flow_emit(
+                "model_runner",
+                "forward.complete",
+                req_ids=input_batch.req_ids,
+                tensors=summarize_tensors(
+                    {
+                        "hidden_states": hidden_states,
+                        "aux_hidden_states": aux_hidden_states,
+                        "intermediate_tensors": output_intermediate_tensors,
+                    }
+                ),
+            )
+
         finished_req_ids = scheduler_output.finished_req_ids
         self.execute_model_state = ExecuteModelState(
             input_batch=input_batch,
@@ -1392,6 +1432,20 @@ class GPUModelRunner(LoRAModelRunnerMixin):
         sampler_output, num_sampled, num_rejected = self.sample(
             hidden_states, input_batch, grammar_output
         )
+        if get_prompt_flow_tracer() is not None:
+            prompt_flow_emit(
+                "model_runner",
+                "sample.complete",
+                req_ids=input_batch.req_ids,
+                tensors=summarize_tensors(
+                    {
+                        "sampled_token_ids": sampler_output.sampled_token_ids,
+                        "num_sampled": num_sampled,
+                        "num_rejected": num_rejected,
+                        "logprobs": sampler_output.logprobs_tensors,
+                    }
+                ),
+            )
 
         if self.pp_handler is not None:
             # Broadcast to non-last PP ranks (handles spec decode multi-token).

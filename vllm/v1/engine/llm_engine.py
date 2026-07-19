@@ -27,6 +27,7 @@ from vllm.sampling_params import SamplingParams
 from vllm.tasks import SupportedTask
 from vllm.tokenizers import TokenizerLike
 from vllm.tracing import init_tracer
+from vllm.tracing.prompt_flow import get_prompt_flow_tracer
 from vllm.usage.usage_lib import UsageContext
 from vllm.v1.engine import EngineCoreRequest, PauseMode
 from vllm.v1.engine.core_client import EngineCoreClient
@@ -263,6 +264,26 @@ class LLMEngine:
         self.input_processor.assign_request_id(request)
 
         req_id = request.request_id
+        if tracer := get_prompt_flow_tracer():
+            tracer.require_single_process(
+                self.vllm_config.parallel_config.world_size_across_dp
+            )
+            tracer.emit(
+                "llm_engine",
+                "request.admitted",
+                request_id=req_id,
+                external_request_id=request.external_req_id,
+                prompt_tokens=(
+                    len(request.prompt_token_ids)
+                    if request.prompt_token_ids is not None
+                    else None
+                ),
+                max_tokens=(
+                    request.sampling_params.max_tokens
+                    if request.sampling_params is not None
+                    else None
+                ),
+            )
 
         # Use cloned params that may have been updated in process_inputs()
         params = request.params

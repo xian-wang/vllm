@@ -39,6 +39,10 @@ from vllm.multimodal.processing import BaseMultiModalProcessor
 from vllm.multimodal.processing import ProcessorInputs as MMProcessorInputs
 from vllm.multimodal.registry import MultiModalTimingRegistry
 from vllm.tokenizers import TokenizerLike
+from vllm.tracing.prompt_flow import (
+    get_prompt_flow_tracer,
+    summarize_engine_input,
+)
 from vllm.utils.async_utils import make_async
 from vllm.utils.counter import AtomicCounter
 from vllm.utils.torch_utils import set_default_torch_num_threads
@@ -989,6 +993,15 @@ class BaseRenderer(ABC, Generic[_T]):
         prompt_extras: dict[str, Any] | None = None,
         skip_mm_cache: bool = False,
     ):
+        tracer = get_prompt_flow_tracer()
+        if tracer is not None:
+            tracer.require_single_request_count(len(prompts))
+            tracer.emit(
+                "renderer",
+                "render.start",
+                prompt_kind="completion",
+                input_type=type(prompts[0]).__name__,
+            )
         arrival_time = time.time()
 
         if tok_params is None:
@@ -999,10 +1012,18 @@ class BaseRenderer(ABC, Generic[_T]):
 
         self._apply_prompt_extras(tok_prompts, prompt_extras)
 
-        return [
+        engine_inputs = [
             self.process_for_engine(prompt, arrival_time, skip_mm_cache=skip_mm_cache)
             for prompt in tok_prompts
         ]
+        if tracer is not None:
+            tracer.emit(
+                "renderer",
+                "render.end",
+                prompt_kind="completion",
+                engine_input=summarize_engine_input(engine_inputs[0]),
+            )
+        return engine_inputs
 
     async def render_cmpl_async(
         self,
@@ -1040,6 +1061,15 @@ class BaseRenderer(ABC, Generic[_T]):
         prompt_extras: dict[str, Any] | None = None,
         skip_mm_cache: bool = False,
     ):
+        tracer = get_prompt_flow_tracer()
+        if tracer is not None:
+            tracer.require_single_request_count(len(conversations))
+            tracer.emit(
+                "renderer",
+                "render.start",
+                prompt_kind="chat",
+                message_count=len(conversations[0]),
+            )
         arrival_time = time.time()
 
         if tok_params is None:
@@ -1064,6 +1094,14 @@ class BaseRenderer(ABC, Generic[_T]):
             self.process_for_engine(prompt, arrival_time, skip_mm_cache=skip_mm_cache)
             for prompt in tok_prompts
         ]
+
+        if tracer is not None:
+            tracer.emit(
+                "renderer",
+                "render.end",
+                prompt_kind="chat",
+                engine_input=summarize_engine_input(eng_prompts[0]),
+            )
 
         return out_conversations, eng_prompts
 

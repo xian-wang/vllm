@@ -34,6 +34,26 @@ python examples/basic/offline_inference/chat.py
 python examples/basic/offline_inference/generate.py
 ```
 
+### Prompt flow source walkthrough
+
+`prompt_flow_trace.py` runs exactly one request with Model Runner V2 in a
+single process. It writes a structured event stream plus derived source-reading
+views:
+
+- `prompt_flow.jsonl`: machine-readable event stream
+- `prompt_flow.md`: ordered prompt flow
+- `scheduler_steps.md`: per-step scheduler state
+- `tensor_shapes.md`: tensor shape, dtype, device, stride, and size
+- `sequence.mmd`: Mermaid sequence diagram source
+
+Run it from the repository root:
+
+```bash
+.venv/bin/python examples/basic/offline_inference/prompt_flow_trace.py \
+  --max-tokens 4 \
+  --output-dir prompt_flow_trace
+```
+
 ## Features
 
 In the scripts that support passing arguments, you can experiment with the following features.

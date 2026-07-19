@@ -26,6 +26,11 @@ from vllm.tracing import (
     extract_trace_context,
     instrument_manual,
 )
+from vllm.tracing.prompt_flow import (
+    get_prompt_flow_tracer,
+    prompt_flow_emit,
+    prompt_flow_finalize,
+)
 from vllm.utils import length_from_prompt_token_ids_or_embeds
 from vllm.v1.engine import EngineCoreOutput, EngineCoreRequest, FinishReason
 from vllm.v1.engine.detokenizer import IncrementalDetokenizer
@@ -603,6 +608,8 @@ class OutputProcessor:
 
         request_outputs: list[RequestOutput | PoolingRequestOutput] = []
         reqs_to_abort: list[str] = []
+        trace_enabled = get_prompt_flow_tracer() is not None
+        trace_finished = False
         for engine_core_output in engine_core_outputs:
             req_id = engine_core_output.request_id
             req_state = self.request_states.get(req_id)
@@ -665,6 +672,33 @@ class OutputProcessor:
                     # LLMEngine: return list of RequestOutputs.
                     request_outputs.append(request_output)
 
+            if trace_enabled:
+                detokenizer = req_state.detokenizer
+                output_text = (
+                    getattr(detokenizer, "output_text", None)
+                    if detokenizer is not None
+                    else None
+                )
+                prompt_flow_emit(
+                    "output_processor",
+                    "tokens.processed",
+                    request_id=req_id,
+                    new_token_ids=new_token_ids,
+                    total_output_tokens=(
+                        detokenizer.num_output_tokens()
+                        if detokenizer is not None
+                        else None
+                    ),
+                    output_text_chars=(
+                        len(output_text) if output_text is not None else None
+                    ),
+                    output_text_tail=(
+                        output_text[-240:] if output_text is not None else None
+                    ),
+                    finish_reason=finish_reason,
+                    stop_reason=stop_reason,
+                )
+
             # Free completed requests.
             if finish_reason is not None:
                 if req_state.streaming_input:
@@ -686,6 +720,19 @@ class OutputProcessor:
                     )
                     if self.tracing_enabled:
                         self.do_tracing(engine_core_output, req_state, iteration_stats)
+
+                    if trace_enabled:
+                        prompt_flow_emit(
+                            "output_processor",
+                            "request.finished",
+                            request_id=req_id,
+                            finish_reason=finish_reason,
+                            stop_reason=stop_reason,
+                        )
+                        trace_finished = True
+
+        if trace_finished:
+            prompt_flow_finalize()
 
         return OutputProcessorOutput(
             request_outputs=request_outputs,

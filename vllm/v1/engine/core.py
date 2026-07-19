@@ -33,6 +33,7 @@ from vllm.lora.request import LoRARequest
 from vllm.multimodal import MULTIMODAL_REGISTRY
 from vllm.tasks import POOLING_TASKS, SupportedTask
 from vllm.tracing import instrument, maybe_init_worker_tracer
+from vllm.tracing.prompt_flow import get_prompt_flow_tracer
 from vllm.transformers_utils.config import maybe_register_config_serialize_by_value
 from vllm.utils import numa_utils
 from vllm.utils.gc_utils import (
@@ -487,6 +488,14 @@ class EngineCore:
         # or finished and not yet removed from the batch.
         if not self.scheduler.has_requests():
             return {}, False
+        tracer = get_prompt_flow_tracer()
+        if tracer is not None:
+            tracer.emit(
+                "engine_core",
+                "step.begin",
+                iteration=getattr(self.scheduler, "current_step", 0) + 1,
+                phase="scheduling",
+            )
         scheduler_output = self.scheduler.schedule(self._should_throttle_prefills())
         future = self.model_executor.execute_model(scheduler_output, non_block=True)
         grammar_output = self.scheduler.get_grammar_bitmask(scheduler_output)
@@ -504,6 +513,16 @@ class EngineCore:
         engine_core_outputs = self.scheduler.update_from_output(
             scheduler_output, model_output
         )
+        if tracer is not None:
+            tracer.emit(
+                "engine_core",
+                "step.end",
+                iteration=getattr(self.scheduler, "current_step", None),
+                total_num_scheduled_tokens=(
+                    scheduler_output.total_num_scheduled_tokens
+                ),
+                output_groups=len(engine_core_outputs),
+            )
 
         return engine_core_outputs, scheduler_output.total_num_scheduled_tokens > 0
 

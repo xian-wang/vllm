@@ -30,6 +30,11 @@ from vllm.model_executor.layers.fused_moe.routed_experts_capturer import (
 from vllm.multimodal import MULTIMODAL_REGISTRY, MultiModalRegistry
 from vllm.multimodal.encoder_budget import MultiModalBudget
 from vllm.multimodal.utils import get_mm_features_in_window
+from vllm.tracing.prompt_flow import (
+    get_prompt_flow_tracer,
+    prompt_flow_emit,
+    summarize_request,
+)
 from vllm.v1.core.encoder_cache_manager import (
     EncoderCacheManager,
     EncoderDecoderCacheManager,
@@ -395,6 +400,39 @@ class Scheduler(SchedulerInterface):
 
     def schedule(self, throttle_prefills: bool = False) -> SchedulerOutput:
         self.current_step += 1
+        trace_request: Request | None = None
+        trace_phase: str | None = None
+        trace_request_before: dict[str, Any] = {}
+        trace_waiting_before = 0
+        trace_running_before = 0
+        trace_free_blocks_before = 0
+        if tracer := get_prompt_flow_tracer():
+            tracer.require_model_runner_v2(self.use_v2_model_runner)
+            trace_request = next(iter(self.requests.values()), None)
+            if trace_request is not None:
+                trace_waiting_before = len(self.waiting) + len(self.skipped_waiting)
+                trace_running_before = len(self.running)
+                trace_free_blocks_before = (
+                    self.kv_cache_manager.block_pool.get_num_free_blocks()
+                )
+                trace_request_before = summarize_request(trace_request)
+                trace_phase = (
+                    "prefill"
+                    if trace_request.num_computed_tokens
+                    < trace_request.num_prompt_tokens
+                    else "decode"
+                )
+                prompt_flow_emit(
+                    "scheduler",
+                    "schedule.begin",
+                    request_id=trace_request.request_id,
+                    iteration=self.current_step,
+                    phase=trace_phase,
+                    waiting=trace_waiting_before,
+                    running=trace_running_before,
+                    free_blocks=trace_free_blocks_before,
+                    request=trace_request_before,
+                )
         # NOTE(woosuk) on the scheduling algorithm:
         # There's no "decoding phase" nor "prefill phase" in the scheduler.
         # Each request just has the num_computed_tokens and
@@ -1133,6 +1171,34 @@ class Scheduler(SchedulerInterface):
 
         with record_function_or_nullcontext("schedule: update_after_schedule"):
             self._update_after_schedule(scheduler_output)
+        if tracer is not None and trace_request is not None:
+            allocated_block_ids = {
+                req_id: blocks.get_block_ids()
+                for req_id, blocks in req_to_new_blocks.items()
+            }
+            prompt_flow_emit(
+                "scheduler",
+                "schedule.end",
+                request_id=trace_request.request_id,
+                iteration=self.current_step,
+                phase=trace_phase,
+                waiting_before=trace_waiting_before,
+                waiting_after=len(self.waiting) + len(self.skipped_waiting),
+                running_before=trace_running_before,
+                running_after=len(self.running),
+                free_blocks_before=trace_free_blocks_before,
+                free_blocks_after=(
+                    self.kv_cache_manager.block_pool.get_num_free_blocks()
+                ),
+                request_before=trace_request_before,
+                request_after=summarize_request(trace_request),
+                num_scheduled_tokens=num_scheduled_tokens,
+                total_num_scheduled_tokens=total_num_scheduled_tokens,
+                block_ids=allocated_block_ids,
+                num_common_prefix_blocks=num_common_prefix_blocks,
+                preempted_req_ids=list(scheduler_output.preempted_req_ids),
+                finished_req_ids=list(scheduler_output.finished_req_ids),
+            )
         return scheduler_output
 
     def _build_kv_connector_meta(
@@ -1506,6 +1572,18 @@ class Scheduler(SchedulerInterface):
         model_runner_output: ModelRunnerOutput,
     ) -> dict[int, EngineCoreOutputs]:
         sampled_token_ids = model_runner_output.sampled_token_ids
+        tracer = get_prompt_flow_tracer()
+        trace_request = None
+        trace_output_phase = None
+        if tracer is not None:
+            trace_request = next(iter(self.requests.values()), None)
+            if trace_request is not None:
+                trace_output_phase = (
+                    "prefill"
+                    if trace_request.num_computed_tokens
+                    <= trace_request.num_prompt_tokens
+                    else "decode"
+                )
         logprobs = model_runner_output.logprobs
         prompt_logprobs_dict = model_runner_output.prompt_logprobs_dict
         num_scheduled_tokens = scheduler_output.num_scheduled_tokens
@@ -1854,6 +1932,24 @@ class Scheduler(SchedulerInterface):
                 engine_core_outputs[0] = eco = EngineCoreOutputs()
             eco.scheduler_stats = stats
 
+        if tracer is not None and trace_request is not None:
+            trace_finished_req_ids = [
+                output.request_id
+                for request_outputs in outputs.values()
+                for output in request_outputs
+                if output.finish_reason is not None
+            ]
+            prompt_flow_emit(
+                "scheduler",
+                "output.received",
+                request_id=trace_request.request_id,
+                iteration=self.current_step,
+                phase=trace_output_phase,
+                sampled_token_ids=sampled_token_ids,
+                finished_req_ids=trace_finished_req_ids,
+                request=summarize_request(trace_request),
+            )
+
         return engine_core_outputs
 
     @staticmethod
@@ -2038,6 +2134,18 @@ class Scheduler(SchedulerInterface):
                 self.connector.on_new_request(request)
             if self.log_stats:
                 request.record_event(EngineCoreEventType.QUEUED)
+            if get_prompt_flow_tracer() is not None:
+                prompt_flow_emit(
+                    "scheduler",
+                    "request.queued",
+                    request_id=request.request_id,
+                    waiting=len(self.waiting) + len(self.skipped_waiting),
+                    running=len(self.running),
+                    free_blocks=(
+                        self.kv_cache_manager.block_pool.get_num_free_blocks()
+                    ),
+                    request=summarize_request(request),
+                )
 
     def finish_requests(
         self, request_ids: str | Iterable[str] | None, finished_status: RequestStatus

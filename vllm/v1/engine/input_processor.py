@@ -26,6 +26,7 @@ from vllm.renderers import BaseRenderer, renderer_from_config
 from vllm.sampling_params import SamplingParams
 from vllm.tasks import GENERATION_TASKS, POOLING_TASKS, SupportedTask
 from vllm.tokenizers import TokenizerLike
+from vllm.tracing.prompt_flow import get_prompt_flow_tracer, summarize_token_ids
 from vllm.utils import length_from_prompt_token_ids_or_embeds, random_uuid
 from vllm.utils.jsontree import json_iter_leaves
 from vllm.v1.engine import EngineCoreRequest
@@ -367,7 +368,7 @@ class InputProcessor:
                     )
                 )
 
-        return EngineCoreRequest(
+        request = EngineCoreRequest(
             request_id=request_id,
             prompt_token_ids=prompt_token_ids,
             prompt_embeds=prompt_embeds,
@@ -383,6 +384,27 @@ class InputProcessor:
             trace_headers=trace_headers,
             resumable=resumable,
         )
+        if tracer := get_prompt_flow_tracer():
+            prompt_summary = summarize_token_ids(prompt_token_ids)
+            prompt_summary["embeds_shape"] = (
+                list(prompt_embeds.shape) if prompt_embeds is not None else None
+            )
+            tracer.emit(
+                "input_processor",
+                "request.created",
+                external_request_id=request_id,
+                prompt=prompt_summary,
+                max_tokens=(
+                    sampling_params.max_tokens if sampling_params is not None else None
+                ),
+                temperature=(
+                    sampling_params.temperature if sampling_params is not None else None
+                ),
+                top_p=sampling_params.top_p if sampling_params is not None else None,
+                multimodal_features=len(mm_features or ()),
+                priority=priority,
+            )
+        return request
 
     def _validate_prompt_len(
         self,

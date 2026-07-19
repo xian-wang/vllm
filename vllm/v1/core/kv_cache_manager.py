@@ -8,6 +8,11 @@ from typing import Literal, overload
 
 from vllm.distributed.kv_events import BlockStored, KVCacheEvent
 from vllm.logger import init_logger
+from vllm.tracing.prompt_flow import (
+    get_prompt_flow_tracer,
+    prompt_flow_emit,
+    summarize_request,
+)
 from vllm.utils.math_utils import cdiv
 from vllm.v1.core.kv_cache_coordinator import get_kv_cache_coordinator
 from vllm.v1.core.kv_cache_metrics import KVCacheMetricsCollector
@@ -348,6 +353,10 @@ class KVCacheManager:
                 "num_new_tokens must be greater than 0 when there are no "
                 "external computed tokens"
             )
+        trace_enabled = get_prompt_flow_tracer() is not None
+        trace_free_blocks_before = (
+            self.block_pool.get_num_free_blocks() if trace_enabled else None
+        )
 
         if new_computed_blocks is not None:
             new_computed_block_list = new_computed_blocks.blocks
@@ -388,6 +397,18 @@ class KVCacheManager:
             )
             required_blocks = num_blocks_to_allocate + watermark_blocks
             if required_blocks > self.block_pool.get_num_free_blocks():
+                if trace_enabled:
+                    prompt_flow_emit(
+                        "kv_cache",
+                        "allocation.failed",
+                        request_id=request.request_id,
+                        num_new_tokens=num_new_tokens,
+                        required_blocks=required_blocks,
+                        available_blocks=self.block_pool.get_num_free_blocks(),
+                        free_blocks_before=trace_free_blocks_before,
+                        request=summarize_request(request),
+                        reason="full_sequence_must_fit",
+                    )
                 return None
 
         num_tokens_main_model = total_computed_tokens + num_new_tokens
@@ -426,6 +447,19 @@ class KVCacheManager:
         required_blocks = num_blocks_to_allocate + watermark_blocks
         if required_blocks > available_blocks:
             # Cannot allocate new blocks
+            if trace_enabled:
+                prompt_flow_emit(
+                    "kv_cache",
+                    "allocation.failed",
+                    request_id=request.request_id,
+                    num_new_tokens=num_new_tokens,
+                    required_blocks=required_blocks,
+                    available_blocks=available_blocks,
+                    free_blocks_before=trace_free_blocks_before,
+                    free_blocks_after=self.block_pool.get_num_free_blocks(),
+                    request=summarize_request(request),
+                    reason="insufficient_free_blocks",
+                )
             return None
 
         if (
@@ -451,7 +485,20 @@ class KVCacheManager:
         # P/D: delay caching blocks if we have to recv from
         # remote. Update state for locally cached blocks.
         if not self.enable_caching or delay_cache_blocks:
-            return self.create_kv_cache_blocks(new_blocks)
+            allocated_blocks = self.create_kv_cache_blocks(new_blocks)
+            if trace_enabled:
+                prompt_flow_emit(
+                    "kv_cache",
+                    "allocation.complete",
+                    request_id=request.request_id,
+                    num_new_tokens=num_new_tokens,
+                    new_block_ids=allocated_blocks.get_block_ids(),
+                    free_blocks_before=trace_free_blocks_before,
+                    free_blocks_after=self.block_pool.get_num_free_blocks(),
+                    request=summarize_request(request),
+                    caching_delayed=delay_cache_blocks,
+                )
+            return allocated_blocks
 
         # NOTE(woosuk): We want to commit (cache) up to num_local_computed_tokens
         # + num_external_computed_tokens + num_new_tokens, but must exclude
@@ -464,7 +511,20 @@ class KVCacheManager:
         )
         self.coordinator.cache_blocks(request, num_tokens_to_cache)
 
-        return self.create_kv_cache_blocks(new_blocks)
+        allocated_blocks = self.create_kv_cache_blocks(new_blocks)
+        if trace_enabled:
+            prompt_flow_emit(
+                "kv_cache",
+                "allocation.complete",
+                request_id=request.request_id,
+                num_new_tokens=num_new_tokens,
+                new_block_ids=allocated_blocks.get_block_ids(),
+                free_blocks_before=trace_free_blocks_before,
+                free_blocks_after=self.block_pool.get_num_free_blocks(),
+                request=summarize_request(request),
+                cached_through_token=num_tokens_to_cache,
+            )
+        return allocated_blocks
 
     def free(self, request: Request) -> None:
         """Free the blocks allocated for the request.
